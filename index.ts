@@ -6,49 +6,93 @@ import cron from "node-cron";
 import { getJiraBriefing } from "./agents/jira";
 import { getWeatherBriefing } from "./agents/weather";
 import { getCalendarBriefing } from "./agents/calendar";
-import { createBot, sendLongMessage } from "./telegram";
+import { getCanvasBriefing } from "./agents/canvas";
+import { SectionResult } from "./agents/types";
+import { createBot, sendHtmlMessage, sleep, escapeHtml } from "./telegram";
+import TelegramBot from "node-telegram-bot-api";
 
-async function buildBriefing(): Promise<string> {
-  const [jira, weather, calendar] = await Promise.allSettled([
-    getJiraBriefing(),
-    getWeatherBriefing(),
-    getCalendarBriefing(),
-  ]);
+const MESSAGE_DELAY_MS = 500;
 
-  const section = (label: string, result: PromiseSettledResult<string>): string => {
-    if (result.status === "fulfilled") return result.value;
-    console.error(`[briefing] ${label} threw:`, (result.reason as Error).message);
-    return `⚠️ ${label} failed: ${(result.reason as Error).message}`;
-  };
-
+function greetingHeader(): string {
   const date = new Date().toLocaleDateString(undefined, {
     weekday: "long",
     month: "long",
     day: "numeric",
   });
-
-  return [
-    `☀️ *Good morning — ${date}*`,
-    "",
-    section("Weather", weather),
-    "",
-    section("Calendar", calendar),
-    "",
-    section("Jira", jira),
-  ].join("\n");
+  return `☀️ <b>Good morning — ${escapeHtml(date)}</b>`;
 }
 
-export async function runBriefing(): Promise<string> {
+function unwrap(label: string, result: PromiseSettledResult<SectionResult>): SectionResult {
+  if (result.status === "fulfilled") return result.value;
+  const msg = (result.reason as Error).message;
+  console.error(`[briefing] ${label} threw:`, msg);
+  return { html: `⚠️ ${label} failed: ${escapeHtml(msg)}`, empty: true };
+}
+
+async function buildSections(): Promise<string[]> {
+  const [jiraR, weatherR, calendarR, canvasR] = await Promise.allSettled([
+    getJiraBriefing(),
+    getWeatherBriefing(),
+    getCalendarBriefing(),
+    getCanvasBriefing(),
+  ]);
+
+  const weather = unwrap("Weather", weatherR);
+  const calendar = unwrap("Calendar", calendarR);
+  const canvas = unwrap("Assignments", canvasR);
+  const jira = unwrap("Jira", jiraR);
+
+  const messages: string[] = [];
+
+  // Message 1: greeting + weather (+ calendar-empty nudge)
+  const firstParts: string[] = [greetingHeader(), "", weather.html];
+  if (calendar.empty && calendar.html === "") {
+    const focusKey = jira.topItem ?? canvas.topItem;
+    if (focusKey) {
+      firstParts.push("");
+      firstParts.push(
+        `📅 No meetings today — good day to focus on <b>${escapeHtml(focusKey)}</b>`,
+      );
+    } else {
+      firstParts.push("");
+      firstParts.push("📅 No meetings today.");
+    }
+  }
+  messages.push(firstParts.join("\n"));
+
+  // Message 2: calendar (only if events exist)
+  if (!calendar.empty && calendar.html !== "") {
+    messages.push(calendar.html);
+  }
+
+  // Message 3: assignments (only if any)
+  if (!canvas.empty && canvas.html !== "") {
+    messages.push(canvas.html);
+  }
+
+  // Message 4: jira focus (only if any)
+  if (!jira.empty && jira.html !== "") {
+    messages.push(jira.html);
+  }
+
+  return messages;
+}
+
+async function sendBriefing(bot: TelegramBot, chatId: number | string): Promise<void> {
+  const messages = await buildSections();
+  for (const [i, msg] of messages.entries()) {
+    await sendHtmlMessage(bot, chatId, msg);
+    if (i < messages.length - 1) await sleep(MESSAGE_DELAY_MS);
+  }
+}
+
+export async function runBriefing(): Promise<void> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) throw new Error("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing");
 
-  const briefing = await buildBriefing();
-
-  // One-shot bot (no polling) for scheduled sends
   const bot = createBot(false);
-  await sendLongMessage(bot, chatId, briefing);
-  return briefing;
+  await sendBriefing(bot, chatId);
 }
 
 async function main() {
@@ -70,12 +114,11 @@ async function main() {
     console.log(`[bot] /brief from chat ${sender}`);
     try {
       await bot.sendMessage(sender, "🧠 Building your briefing — one moment…");
-      const briefing = await buildBriefing();
-      await sendLongMessage(bot, sender, briefing);
+      await sendBriefing(bot, sender);
     } catch (err) {
-      const msg = (err as Error).message;
-      console.error("[bot] /brief failed:", msg);
-      await bot.sendMessage(sender, `❌ Error: ${msg}`);
+      const errMsg = (err as Error).message;
+      console.error("[bot] /brief failed:", errMsg);
+      await bot.sendMessage(sender, `❌ Error: ${errMsg}`);
     }
   });
 
@@ -97,12 +140,11 @@ async function main() {
     async () => {
       console.log(`[cron] firing at ${new Date().toISOString()}`);
       try {
-        const briefing = await buildBriefing();
-        await sendLongMessage(bot, chatId, briefing);
+        await sendBriefing(bot, chatId);
       } catch (err) {
-        const msg = (err as Error).message;
-        console.error("[cron] failed:", msg);
-        await bot.sendMessage(chatId, `❌ Morning briefing failed: ${msg}`);
+        const errMsg = (err as Error).message;
+        console.error("[cron] failed:", errMsg);
+        await bot.sendMessage(chatId, `❌ Morning briefing failed: ${errMsg}`);
       }
     },
     tz ? { timezone: tz } : undefined,

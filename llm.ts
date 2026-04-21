@@ -18,7 +18,7 @@ export async function askGPT(prompt: string, systemPrompt?: string): Promise<str
   const response = await client.chat.completions.create({
     model: MODEL,
     messages,
-    temperature: 0.4,
+    temperature: 0,
   });
 
   return response.choices[0]?.message?.content?.trim() ?? "";

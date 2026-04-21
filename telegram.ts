@@ -8,6 +8,10 @@ export function createBot(polling = true): TelegramBot {
   return new TelegramBot(token, { polling });
 }
 
+export function escapeHtml(raw: string): string {
+  return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 function splitMessage(text: string, limit = TELEGRAM_LIMIT): string[] {
   if (text.length <= limit) return [text];
 
@@ -15,7 +19,6 @@ function splitMessage(text: string, limit = TELEGRAM_LIMIT): string[] {
   let remaining = text;
 
   while (remaining.length > limit) {
-    // Prefer splitting on a double newline, then a single newline, then a space
     let splitAt = remaining.lastIndexOf("\n\n", limit);
     if (splitAt < limit / 2) splitAt = remaining.lastIndexOf("\n", limit);
     if (splitAt < limit / 2) splitAt = remaining.lastIndexOf(" ", limit);
@@ -29,7 +32,7 @@ function splitMessage(text: string, limit = TELEGRAM_LIMIT): string[] {
   return chunks;
 }
 
-export async function sendLongMessage(
+export async function sendHtmlMessage(
   bot: TelegramBot,
   chatId: number | string,
   text: string,
@@ -37,11 +40,17 @@ export async function sendLongMessage(
   const chunks = splitMessage(text);
   for (const chunk of chunks) {
     try {
-      await bot.sendMessage(chatId, chunk, { parse_mode: "Markdown" });
+      await bot.sendMessage(chatId, chunk, {
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
     } catch (err) {
-      // Fallback: Markdown can fail on unbalanced characters — retry as plain text
-      console.warn("[telegram] markdown send failed, retrying plain:", (err as Error).message);
+      console.warn("[telegram] HTML send failed, retrying plain:", (err as Error).message);
       await bot.sendMessage(chatId, chunk);
     }
   }
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

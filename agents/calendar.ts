@@ -1,13 +1,13 @@
 import ical from "node-ical";
-import { askGPTWithRetry } from "../llm";
+import { escapeHtml } from "../telegram";
+import { SectionResult } from "./types";
 
 type CalendarEvent = {
   title: string;
-  start: string;
-  end: string | null;
+  start: Date;
+  end: Date | null;
   allDay: boolean;
   location: string | null;
-  description: string | null;
 };
 
 function collectUrls(): string[] {
@@ -18,7 +18,6 @@ function collectUrls(): string[] {
 }
 
 function isAllDay(evt: any): boolean {
-  // node-ical sets datetype on start/end for DATE-only values
   if (evt.datetype === "date") return true;
   const start = evt.start instanceof Date ? evt.start : new Date(evt.start);
   const end = evt.end instanceof Date ? evt.end : evt.end ? new Date(evt.end) : null;
@@ -39,20 +38,28 @@ function sameDay(a: Date, b: Date): boolean {
   );
 }
 
-export async function getCalendarBriefing(): Promise<string> {
+function formatTime(d: Date): string {
+  const h = d.getHours().toString().padStart(2, "0");
+  const m = d.getMinutes().toString().padStart(2, "0");
+  return `${h}:${m}`;
+}
+
+export async function getCalendarBriefing(): Promise<SectionResult> {
   const urls = collectUrls();
   if (urls.length === 0) {
-    return "⚠️ Calendar unavailable: no iCal URLs configured";
+    return { html: "⚠️ Calendar unavailable: no iCal URLs configured", empty: true };
   }
 
   const today = new Date();
-
   const results = await Promise.allSettled(urls.map((url) => ical.async.fromURL(url)));
 
   const failed = results.filter((r) => r.status === "rejected");
   if (failed.length === urls.length) {
-    console.error("[calendar] all iCal fetches failed:", failed.map((f: any) => f.reason?.message));
-    return "⚠️ Calendar unavailable";
+    console.error(
+      "[calendar] all iCal fetches failed:",
+      failed.map((f: any) => f.reason?.message),
+    );
+    return { html: "⚠️ Calendar unavailable", empty: true };
   }
 
   const events: CalendarEvent[] = results
@@ -64,30 +71,34 @@ export async function getCalendarBriefing(): Promise<string> {
     })
     .map((e: any) => ({
       title: e.summary ?? "(no title)",
-      start: (e.start instanceof Date ? e.start : new Date(e.start)).toISOString(),
-      end: e.end ? (e.end instanceof Date ? e.end : new Date(e.end)).toISOString() : null,
+      start: e.start instanceof Date ? e.start : new Date(e.start),
+      end: e.end ? (e.end instanceof Date ? e.end : new Date(e.end)) : null,
       allDay: isAllDay(e),
       location: e.location ?? null,
-      description: e.description ?? null,
-    }));
+    }))
+    .sort((a, b) => a.start.getTime() - b.start.getTime());
 
   if (events.length === 0) {
-    return "📅 *Calendar*\nNo events scheduled today. Clear runway. 🛫";
+    return { html: "", empty: true };
   }
 
-  const prompt = `
-Here are my calendar events for today (${today.toDateString()}):
-${JSON.stringify(events, null, 2)}
+  const timed = events.filter((e) => !e.allDay);
+  const allDay = events.filter((e) => e.allDay);
 
-Write a concise Telegram message (Markdown + emojis) that:
-1. Starts with a header like "📅 *Today — N events*".
-2. Lists meetings with their start times (local).
-3. Treats all-day events as to-dos under a "✅ *To-dos*" subheader.
-4. Flags anything that needs prep (meetings with agendas, docs to review, external attendees hinted in the description).
-5. Calls out time conflicts if any exist.
+  const lines: string[] = [`📅 <b>Calendar — ${events.length} event${events.length === 1 ? "" : "s"}</b>`, ""];
 
-Keep it short and scannable. No filler.
-`.trim();
+  for (const evt of timed) {
+    const loc = evt.location ? ` (${escapeHtml(evt.location)})` : "";
+    lines.push(`${formatTime(evt.start)} — ${escapeHtml(evt.title)}${loc}`);
+  }
 
-  return askGPTWithRetry(prompt);
+  if (allDay.length > 0) {
+    if (timed.length > 0) lines.push("");
+    lines.push("✅ <b>To-dos</b>");
+    for (const evt of allDay) {
+      lines.push(`• ${escapeHtml(evt.title)}`);
+    }
+  }
+
+  return { html: lines.join("\n"), empty: false };
 }

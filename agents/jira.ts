@@ -1,23 +1,29 @@
 import axios from "axios";
-import { askGPTWithRetry } from "../llm";
+import { escapeHtml } from "../telegram";
+import { SectionResult } from "./types";
 
 type JiraInstance = {
   url: string;
   email: string;
   token: string;
-  projects: string[];
+  projects?: string[];
+  assigneeOnly?: boolean;
 };
 
-type TaggedIssue = {
+type Issue = {
   key: string;
+  project: string;
   summary: string;
   status: string;
+  statusCategory: string;
   priority: string | null;
-  issueType: string;
   updated: string;
   dueDate: string | null;
   domain: string;
 };
+
+const PER_PROJECT_LIMIT = 5;
+const BLOCKED_PROJECTS = new Set(["GCMS"]);
 
 function parseInstances(): JiraInstance[] {
   const raw = process.env.JIRA_INSTANCES;
@@ -31,7 +37,6 @@ function parseInstances(): JiraInstance[] {
 }
 
 function normalizeUrl(url: string): string {
-  // Strip any path like /jira/software/projects/XYZ — keep only origin
   try {
     const u = new URL(url);
     return `${u.protocol}//${u.host}`;
@@ -40,84 +45,167 @@ function normalizeUrl(url: string): string {
   }
 }
 
-async function fetchIssuesForInstance(instance: JiraInstance): Promise<TaggedIssue[]> {
+async function fetchIssuesForInstance(instance: JiraInstance): Promise<Issue[]> {
   const baseUrl = normalizeUrl(instance.url);
   const authHeader =
     "Basic " + Buffer.from(`${instance.email}:${instance.token}`).toString("base64");
 
-  const jql = `assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC`;
+  const allowed = (instance.projects ?? []).filter((k) => !BLOCKED_PROJECTS.has(k));
+  if ((instance.projects ?? []).length > 0 && allowed.length === 0) {
+    // Every project on this instance is blocked — nothing to do.
+    return [];
+  }
+  const projectClause =
+    allowed.length > 0 ? ` AND project in (${allowed.map((k) => `"${k}"`).join(",")})` : "";
 
-  // Atlassian retired /rest/api/3/search — use the new /search/jql endpoint.
+  const assigneeOnly = instance.assigneeOnly !== false; // default true
+  const assigneeClause = assigneeOnly ? "assignee = currentUser() AND " : "";
+
+  const jql = `${assigneeClause}statusCategory != Done${projectClause} ORDER BY status ASC, updated DESC`;
+
   const res = await axios.get(`${baseUrl}/rest/api/3/search/jql`, {
-    headers: {
-      Authorization: authHeader,
-      Accept: "application/json",
-    },
+    headers: { Authorization: authHeader, Accept: "application/json" },
     params: {
       jql,
-      maxResults: 20,
-      fields: "summary,status,priority,issuetype,updated,duedate",
+      maxResults: 100,
+      fields: "summary,status,priority,updated,duedate,project",
     },
     timeout: 15000,
   });
 
-  const issues = (res.data?.issues ?? []) as any[];
+  const raw = (res.data?.issues ?? []) as any[];
 
-  return issues.map((issue) => ({
-    key: issue.key,
-    summary: issue.fields?.summary ?? "",
-    status: issue.fields?.status?.name ?? "Unknown",
-    priority: issue.fields?.priority?.name ?? null,
-    issueType: issue.fields?.issuetype?.name ?? "Task",
-    updated: issue.fields?.updated ?? "",
-    dueDate: issue.fields?.duedate ?? null,
-    domain: baseUrl,
-  }));
+  return raw.map((issue) => {
+    const key: string = issue.key ?? "";
+    const projectKey: string = issue.fields?.project?.key ?? key.split("-")[0] ?? "UNKNOWN";
+    return {
+      key,
+      project: projectKey,
+      summary: issue.fields?.summary ?? "",
+      status: issue.fields?.status?.name ?? "Unknown",
+      statusCategory: issue.fields?.status?.statusCategory?.key ?? "new",
+      priority: issue.fields?.priority?.name ?? null,
+      updated: issue.fields?.updated ?? "",
+      dueDate: issue.fields?.duedate ?? null,
+      domain: baseUrl,
+    };
+  });
 }
 
-export async function getJiraBriefing(): Promise<string> {
+function isOnHold(issue: Issue): boolean {
+  return /on\s*hold/i.test(issue.status);
+}
+
+function isInProgress(issue: Issue): boolean {
+  return issue.statusCategory === "indeterminate" && !isOnHold(issue);
+}
+
+function isToDo(issue: Issue): boolean {
+  return issue.statusCategory === "new" && !isOnHold(issue);
+}
+
+function rankStatus(issue: Issue): number {
+  if (isInProgress(issue)) return 0;
+  if (isToDo(issue)) return 1;
+  if (isOnHold(issue)) return 2;
+  return 3;
+}
+
+export async function getJiraBriefing(): Promise<SectionResult> {
   const instances = parseInstances();
   if (instances.length === 0) {
-    return "⚠️ Jira unavailable: no instances configured";
+    return { html: "⚠️ Jira unavailable: no instances configured", empty: true };
   }
 
   const results = await Promise.allSettled(instances.map(fetchIssuesForInstance));
 
-  const failedDomains: string[] = [];
-  const allIssues: TaggedIssue[] = results.flatMap((result, i) => {
-    if (result.status === "rejected") {
-      const domain = normalizeUrl(instances[i].url);
-      failedDomains.push(domain);
-      console.error(`[jira] ${domain} failed:`, (result.reason as Error).message);
-      return [];
-    }
-    return result.value;
+  const failed: string[] = [];
+  const all: Issue[] = results
+    .flatMap((r, i) => {
+      if (r.status === "rejected") {
+        const domain = normalizeUrl(instances[i].url);
+        failed.push(domain);
+        console.error(`[jira] ${domain} failed:`, (r.reason as Error).message);
+        return [];
+      }
+      return r.value;
+    })
+    .filter((issue) => !BLOCKED_PROJECTS.has(issue.project));
+
+  if (all.length === 0 && failed.length === instances.length) {
+    return { html: "⚠️ Jira unavailable: all domains failed", empty: true };
+  }
+
+  const totals = {
+    open: all.length,
+    inProgress: all.filter(isInProgress).length,
+    toDo: all.filter(isToDo).length,
+    onHold: all.filter(isOnHold).length,
+  };
+
+  const inProgressList = all.filter(isInProgress);
+  const topItem = inProgressList[0]?.key ?? all.filter(isToDo)[0]?.key;
+
+  if (totals.open === 0) {
+    return {
+      html: "🎯 <b>Jira — Today's Focus</b>\n\nNo open tickets. 🎉",
+      empty: true,
+    };
+  }
+
+  const byProject = new Map<string, Issue[]>();
+  for (const issue of all) {
+    const bucket = byProject.get(issue.project) ?? [];
+    bucket.push(issue);
+    byProject.set(issue.project, bucket);
+  }
+
+  const projectsSorted = [...byProject.keys()].sort((a, b) => {
+    const diff = byProject.get(b)!.length - byProject.get(a)!.length;
+    if (diff !== 0) return diff;
+    return a.localeCompare(b);
   });
 
-  if (allIssues.length === 0 && failedDomains.length === instances.length) {
-    return "⚠️ Jira unavailable: all domains failed";
+  const lines: string[] = ["🎯 <b>Jira — Today's Focus</b>", ""];
+
+  for (const projectKey of projectsSorted) {
+    const bucket = byProject.get(projectKey)!;
+    const projectOpen = all.filter((i) => i.project === projectKey).length;
+    bucket.sort((a, b) => rankStatus(a) - rankStatus(b));
+
+    lines.push(`<b>${escapeHtml(projectKey)}</b> — ${projectOpen} open`);
+
+    const shown = bucket.slice(0, PER_PROJECT_LIMIT);
+    for (const issue of shown) {
+      let icon = "⚪";
+      let statusSuffix = "";
+      if (isInProgress(issue)) {
+        icon = "🔵";
+        statusSuffix = ` — <i>${escapeHtml(issue.status)}</i>`;
+      } else if (isOnHold(issue)) {
+        icon = "⏸️";
+        statusSuffix = ` — <i>On Hold</i>`;
+      }
+      const summary = escapeHtml(issue.summary);
+      const key = escapeHtml(issue.key);
+      lines.push(`${icon} ${key}: ${summary}${statusSuffix}`);
+    }
+
+    const remaining = bucket.length - shown.length;
+    if (remaining > 0) lines.push(`   ... +${remaining} more`);
+    lines.push("");
   }
 
-  if (allIssues.length === 0) {
-    return "📋 *Jira*\nNo open tickets assigned to you. 🎉";
+  lines.push(
+    `📊 Total: ${totals.open} open · ${totals.inProgress} in progress · ${totals.toDo} to do · ${totals.onHold} on hold`,
+  );
+
+  if (failed.length > 0) {
+    lines.push("");
+    lines.push(
+      `⚠️ Some domains were unreachable: ${failed.map((d) => escapeHtml(new URL(d).host)).join(", ")}`,
+    );
   }
 
-  const prompt = `
-You are briefing me on my open Jira tickets across multiple Atlassian domains.
-
-Here are my tickets (each tagged with its source domain):
-${JSON.stringify(allIssues, null, 2)}
-
-${failedDomains.length > 0 ? `Note: these domains were unreachable — mention this at the end: ${failedDomains.join(", ")}` : ""}
-
-Produce a concise Telegram message (Markdown, with emojis) that:
-1. Groups tickets by priority (Highest/High first, then Medium, then Low/None).
-2. For each ticket show: key, short summary, status, and the domain it's from (host only, e.g. "amanbank").
-3. Flags blockers or overdue due dates.
-4. Ends with ONE short actionable recommendation of what to tackle first.
-
-Keep it tight — no preamble, no filler. Start with a header like "📋 *Jira — N open*".
-`.trim();
-
-  return askGPTWithRetry(prompt);
+  return { html: lines.join("\n"), empty: false, topItem };
 }

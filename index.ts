@@ -1,6 +1,5 @@
 import * as dotenv from "dotenv";
-import * as path from "path";
-dotenv.config({ path: path.resolve(__dirname, "../envs") });
+dotenv.config();
 
 import cron from "node-cron";
 import { getJiraBriefing } from "./agents/jira";

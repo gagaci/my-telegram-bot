@@ -143,7 +143,11 @@ async function main() {
       } catch (err) {
         const errMsg = (err as Error).message;
         console.error("[cron] failed:", errMsg);
-        await bot.sendMessage(chatId, `❌ Morning briefing failed: ${errMsg}`);
+        try {
+          await bot.sendMessage(chatId, `❌ Morning briefing failed: ${errMsg}`);
+        } catch (notifyErr) {
+          console.error("[cron] failed to notify chat:", (notifyErr as Error).message);
+        }
       }
     },
     tz ? { timezone: tz } : undefined,

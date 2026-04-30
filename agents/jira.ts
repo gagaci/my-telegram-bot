@@ -25,6 +25,18 @@ type Issue = {
 const PER_PROJECT_LIMIT = 5;
 const BLOCKED_PROJECTS = new Set(["GCMS"]);
 
+function describeAxiosError(err: unknown): string {
+  if (!axios.isAxiosError(err)) return (err as Error).message;
+
+  const status = err.response?.status;
+  const statusText = err.response?.statusText;
+  const messages = err.response?.data?.errorMessages;
+  const messageText = Array.isArray(messages) && messages.length > 0 ? `: ${messages.join("; ")}` : "";
+
+  if (status) return `HTTP ${status}${statusText ? ` ${statusText}` : ""}${messageText}`;
+  return err.message;
+}
+
 function parseInstances(): JiraInstance[] {
   const raw = process.env.JIRA_INSTANCES;
   if (!raw) return [];
@@ -49,6 +61,14 @@ async function fetchIssuesForInstance(instance: JiraInstance): Promise<Issue[]> 
   const baseUrl = normalizeUrl(instance.url);
   const authHeader =
     "Basic " + Buffer.from(`${instance.email}:${instance.token}`).toString("base64");
+  const headers = { Authorization: authHeader, Accept: "application/json" };
+
+  // Jira search endpoints can return 200 anonymously. Verify credentials first so
+  // invalid tokens do not masquerade as "no open tickets".
+  await axios.get(`${baseUrl}/rest/api/3/myself`, {
+    headers,
+    timeout: 15000,
+  });
 
   const allowed = (instance.projects ?? []).filter((k) => !BLOCKED_PROJECTS.has(k));
   if ((instance.projects ?? []).length > 0 && allowed.length === 0) {
@@ -64,7 +84,7 @@ async function fetchIssuesForInstance(instance: JiraInstance): Promise<Issue[]> 
   const jql = `${assigneeClause}statusCategory != Done${projectClause} ORDER BY status ASC, updated DESC`;
 
   const res = await axios.get(`${baseUrl}/rest/api/3/search/jql`, {
-    headers: { Authorization: authHeader, Accept: "application/json" },
+    headers,
     params: {
       jql,
       maxResults: 100,
@@ -119,13 +139,14 @@ export async function getJiraBriefing(): Promise<SectionResult> {
 
   const results = await Promise.allSettled(instances.map(fetchIssuesForInstance));
 
-  const failed: string[] = [];
+  const failed: { domain: string; reason: string }[] = [];
   const all: Issue[] = results
     .flatMap((r, i) => {
       if (r.status === "rejected") {
         const domain = normalizeUrl(instances[i].url);
-        failed.push(domain);
-        console.error(`[jira] ${domain} failed:`, (r.reason as Error).message);
+        const reason = describeAxiosError(r.reason);
+        failed.push({ domain, reason });
+        console.error(`[jira] ${domain} failed:`, reason);
         return [];
       }
       return r.value;
@@ -133,7 +154,10 @@ export async function getJiraBriefing(): Promise<SectionResult> {
     .filter((issue) => !BLOCKED_PROJECTS.has(issue.project));
 
   if (all.length === 0 && failed.length === instances.length) {
-    return { html: "⚠️ Jira unavailable: all domains failed", empty: true };
+    const details = failed
+      .map((f) => `• ${escapeHtml(new URL(f.domain).host)} — ${escapeHtml(f.reason)}`)
+      .join("\n");
+    return { html: `⚠️ Jira unavailable: all domains failed\n${details}`, empty: false };
   }
 
   const totals = {
@@ -203,7 +227,7 @@ export async function getJiraBriefing(): Promise<SectionResult> {
   if (failed.length > 0) {
     lines.push("");
     lines.push(
-      `⚠️ Some domains were unreachable: ${failed.map((d) => escapeHtml(new URL(d).host)).join(", ")}`,
+      `⚠️ Some domains were unreachable: ${failed.map((f) => escapeHtml(new URL(f.domain).host)).join(", ")}`,
     );
   }
 

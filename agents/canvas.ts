@@ -195,10 +195,7 @@ export async function getCanvasBriefing(): Promise<SectionResult> {
       const course = escapeHtml(a.courseName);
       const title = escapeHtml(a.title);
       const pts = a.pointsPossible != null ? ` · ${a.pointsPossible} pts` : "";
-      const statusSuffix =
-        a.submissionStatus !== "submitted" && a.submissionStatus !== "graded"
-          ? ` · <i>${escapeHtml(prettyStatus(a.submissionStatus))}</i>`
-          : "";
+      const statusSuffix = ` · <i>${escapeHtml(prettyStatus(a.submissionStatus))}</i>`;
       const urgent =
         a.dueAt && a.dueAt.getTime() - now < 24 * 60 * 60 * 1000 && a.dueAt.getTime() >= now
           ? "🚨 <b>URGENT</b> "

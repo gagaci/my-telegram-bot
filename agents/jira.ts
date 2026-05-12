@@ -1,6 +1,7 @@
 import axios from "axios";
 import { escapeHtml } from "../telegram";
 import { SectionResult } from "./types";
+import { isOAuthConfigured, getAccessToken } from "./jira-auth";
 
 type JiraInstance = {
   url: string;
@@ -59,9 +60,17 @@ function normalizeUrl(url: string): string {
 
 async function fetchIssuesForInstance(instance: JiraInstance): Promise<Issue[]> {
   const baseUrl = normalizeUrl(instance.url);
-  const authHeader =
-    "Basic " + Buffer.from(`${instance.email}:${instance.token}`).toString("base64");
-  const headers = { Authorization: authHeader, Accept: "application/json" };
+
+  let authValue: string;
+  if (isOAuthConfigured()) {
+    authValue = `Bearer ${await getAccessToken()}`;
+  } else {
+    if (!instance.email || !instance.token) {
+      throw new Error("No OAuth configured and no email/token in instance config");
+    }
+    authValue = "Basic " + Buffer.from(`${instance.email}:${instance.token}`).toString("base64");
+  }
+  const headers = { Authorization: authValue, Accept: "application/json" };
 
   // Jira search endpoints can return 200 anonymously. Verify credentials first so
   // invalid tokens do not masquerade as "no open tickets".
@@ -155,9 +164,10 @@ export async function getJiraBriefing(): Promise<SectionResult> {
 
   if (all.length === 0 && failed.length === instances.length) {
     const details = failed
-      .map((f) => `• ${escapeHtml(new URL(f.domain).host)} — ${escapeHtml(f.reason)}`)
+      .map((f) => `• ${new URL(f.domain).host} — ${f.reason}`)
       .join("\n");
-    return { html: `⚠️ Jira unavailable: all domains failed\n${details}`, empty: false };
+    console.warn(`[jira] all domains failed, skipping section:\n${details}`);
+    return { html: "", empty: true };
   }
 
   const totals = {

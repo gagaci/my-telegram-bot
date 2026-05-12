@@ -8,6 +8,7 @@ import { getCalendarBriefing } from "./agents/calendar";
 import { getCanvasBriefing } from "./agents/canvas";
 import { SectionResult } from "./agents/types";
 import { createBot, sendHtmlMessage, sleep, escapeHtml } from "./telegram";
+import { isOAuthConfigured, buildAuthUrl, exchangeCode } from "./agents/jira-auth";
 import TelegramBot from "node-telegram-bot-api";
 
 const MESSAGE_DELAY_MS = 500;
@@ -101,12 +102,15 @@ async function main() {
 
   const bot = createBot(true);
 
-  await bot
-    .setMyCommands([
-      { command: "brief", description: "Get today's morning briefing" },
-      { command: "start", description: "Show welcome message" },
-    ])
-    .catch((err) => console.warn("[bot] setMyCommands failed:", err.message));
+  const commands = [
+    { command: "brief", description: "Get today's morning briefing" },
+    { command: "start", description: "Show welcome message" },
+  ];
+  if (isOAuthConfigured()) {
+    commands.push({ command: "authjira", description: "Connect Jira via OAuth" });
+    commands.push({ command: "jiracode", description: "Finish Jira OAuth (paste code here)" });
+  }
+  await bot.setMyCommands(commands).catch((err) => console.warn("[bot] setMyCommands failed:", err.message));
 
   bot.onText(/^\/brief(\s|$)/, async (msg) => {
     const sender = msg.chat.id;
@@ -127,6 +131,42 @@ async function main() {
       "👋 Morning Briefing Bot online.\nSend /brief to run it on demand.",
     );
   });
+
+  if (isOAuthConfigured()) {
+    bot.onText(/^\/authjira(\s|$)/, async (msg) => {
+      try {
+        const url = buildAuthUrl();
+        await bot.sendMessage(
+          msg.chat.id,
+          `🔑 <b>Connect Jira</b>\n\n1. Open this link and authorize:\n${url}\n\n2. After authorizing, your browser will redirect to a localhost URL. <b>Copy the full URL</b> from the address bar.\n\n3. Send it here with:\n<code>/jiracode &lt;paste URL or just the code=... value&gt;</code>`,
+          { parse_mode: "HTML" },
+        );
+      } catch (err) {
+        await bot.sendMessage(msg.chat.id, `❌ ${(err as Error).message}`);
+      }
+    });
+
+    bot.onText(/^\/jiracode\s+(.+)/, async (msg, match) => {
+      const input = (match?.[1] ?? "").trim();
+      // Accept either the full redirect URL or just the bare code value
+      let code = input;
+      try {
+        const parsed = new URL(input);
+        code = parsed.searchParams.get("code") ?? input;
+      } catch {
+        // not a URL — treat as raw code
+      }
+      try {
+        await exchangeCode(code);
+        await bot.sendMessage(
+          msg.chat.id,
+          "✅ Jira connected! Tokens will refresh automatically — you won't need to do this again.",
+        );
+      } catch (err) {
+        await bot.sendMessage(msg.chat.id, `❌ Failed to exchange code: ${(err as Error).message}`);
+      }
+    });
+  }
 
   bot.on("polling_error", (err) => {
     console.error("[bot] polling error:", err.message);
